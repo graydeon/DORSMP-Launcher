@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node electron/handlers/redact.check.ts && node electron/handlers/memory.check.ts",
+    "test": "node electron/handlers/redact.check.ts && node electron/handlers/memory.check.ts && node electron/handlers/sessionlogs.check.ts",
     "release:win": "npm run build && electron-builder --win",
     "release:mac": "npm run build && electron-builder --mac",
     "release:lin": "npm run build && electron-builder --linux"

@@ -1,15 +1,17 @@
 import { ipcMain, type BrowserWindow } from 'electron'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs/promises'
 import path from 'node:path'
 import { CrashReport, Launcher } from 'eml-lib'
 import type { Account, LauncherEvents } from 'eml-lib'
 import logger from 'electron-log/main'
 import { ADMINTOOL_URL, GAME_FOLDER } from '../const'
 import { maskTokens } from './redact'
+import { hasLogsToSend, lastLaunch, markLaunch, readSessionLogs } from './sessionlogs'
 import { readSettings } from './settings'
 
 type CrashData = LauncherEvents['launch_crash'][0]
+// Set by "Send logs", which may also take files from before the last launch.
+type ReportData = CrashData & { manual?: boolean }
 type Logs = { launcherLogs: string; launchArgs: string; crashReportLog: string; latestLog: string }
 
 type PendingCrashReport = {
@@ -36,44 +38,24 @@ function tail(text: string) {
   return text.length > MAX_LOG_CHARS ? `[... ${text.length - MAX_LOG_CHARS} earlier characters cut ...]\n${text.slice(-MAX_LOG_CHARS)}` : text
 }
 
-// Native crashes (exit code 0xC0000005 and friends) leave no Minecraft crash report, only debug.log and a JVM hs_err file.
-async function extraLogs(gameDir: string) {
-  let out = ''
-  try {
-    const debug = await fs.readFile(path.join(gameDir, 'logs', 'debug.log'), 'utf-8')
-    out += `\n\n=== DEBUG LOG (debug.log) ===\n${tail(stripSpeech(debug))}`
-  } catch {
-    out += '\n\n=== DEBUG LOG ===\nlogs/debug.log not found.'
-  }
-  try {
-    const files = await fs.readdir(gameDir)
-    const errs = await Promise.all(
-      files.filter((f) => /^hs_err_pid\d+\.log$/.test(f)).map(async (f) => ({ f, t: (await fs.stat(path.join(gameDir, f))).mtimeMs }))
-    )
-    const newest = errs.sort((a, b) => b.t - a.t)[0]
-    if (newest && Date.now() - newest.t < 24 * 3600 * 1000) {
-      out += `\n\n=== JVM FATAL ERROR LOG (${newest.f}) ===\n${tail(await fs.readFile(path.join(gameDir, newest.f), 'utf-8'))}`
-    }
-  } catch {
-    // no game dir yet
-  }
-  return out
-}
-
-function createCrashReport() {
+function createCrashReport(launchTimes: WeakMap<Launcher, number>) {
   const instance = new CrashReport(ADMINTOOL_URL)
-  // eml-lib reads latest.log and the newest crash-reports/*.txt; add debug.log and hs_err, and drop voice transcripts.
+  // eml-lib attaches the newest crash-reports/*.txt however old it is. Send only this session's files, add debug.log and
+  // hs_err (native crashes leave no Minecraft crash report), and drop voice transcripts.
   // Everything still goes through eml-lib's sanitizer (username, UUID, tokens, IPs) afterwards.
   const internal = instance as unknown as {
-    readLogs: (launcher: Launcher, crashData: CrashData) => Promise<Logs>
+    readLogs: (launcher: Launcher, crashData: ReportData) => Promise<Logs>
     sanitizeText: (text: string, launcher: Launcher) => string
   }
   const readLogs = internal.readLogs.bind(instance)
   internal.readLogs = async (launcher, crashData) => {
     const logs = await readLogs(launcher, crashData)
-    logs.latestLog = tail(stripSpeech(logs.latestLog))
+    const gameDir = launcher.config.root
+    const { crash, jvm, latest, debug } = await readSessionLogs(gameDir, launchTimes.get(launcher) ?? (await lastLaunch(gameDir)), !!crashData.manual)
+    logs.latestLog = tail(stripSpeech(latest.text))
     logs.launcherLogs = stripSpeech(logs.launcherLogs)
-    logs.crashReportLog = `=== PLAYER ===\n${launcher.config.account.name}\n\n${logs.crashReportLog}${await extraLogs(launcher.config.root)}`
+    logs.crashReportLog = `=== PLAYER ===\n${launcher.config.account.name}\n\n${crash.text}\n\n=== DEBUG LOG (debug.log) ===\n${tail(stripSpeech(debug.text))}`
+    if (jvm.name) logs.crashReportLog += `\n\n=== JVM FATAL ERROR LOG (${jvm.name}) ===\n${tail(jvm.text)}`
     return logs
   }
   // Admins need to know who crashed, so keep the Minecraft username. UUID, tokens, the PC's
@@ -93,7 +75,8 @@ function errorMessage(error: unknown) {
 }
 
 export function registerCrashReportHandlers(mainWindow: BrowserWindow): CrashReportIntegration {
-  const instance = createCrashReport()
+  const launchTimes = new WeakMap<Launcher, number>()
+  const instance = createCrashReport(launchTimes)
   const pending = new Map<string, PendingCrashReport>()
   let lastLauncher: Launcher | null = null
   let lastExitCode = 0
@@ -127,13 +110,18 @@ export function registerCrashReportHandlers(mainWindow: BrowserWindow): CrashRep
       const { memory } = readSettings()
       const launcher = sameProfile ? lastLauncher! : new Launcher({ url: ADMINTOOL_URL, root: GAME_FOLDER, profile: { slug: payload.profileSlug }, account: payload.account, memory: { min: memory.min * 1024, max: memory.max * 1024 } })
       const gameDir = launcher.config.root
-      await instance.send(launcher, {
+      if (!(await hasLogsToSend(gameDir))) {
+        return { success: false, error: 'there are no game logs yet. Start the game once, then send them again.' }
+      }
+      const report: ReportData = {
+        manual: true,
         code: sameProfile ? lastExitCode : 0,
         date: new Date().toISOString(),
         javaPath: path.join(gameDir, 'runtime', 'jre-21', 'bin', process.platform === 'win32' ? 'java.exe' : 'java'),
         logsPath: path.join(gameDir, 'logs', 'latest.log'),
         crashReportsDir: path.join(gameDir, 'crash-reports')
-      })
+      }
+      await instance.send(launcher, report)
       return { success: true }
     } catch (error) {
       logger.error('Failed to send logs:', error)
@@ -145,6 +133,10 @@ export function registerCrashReportHandlers(mainWindow: BrowserWindow): CrashRep
     instance,
     attachLauncher(launcher) {
       lastLauncher = launcher
+      launcher.on('launch_launch', () => {
+        launchTimes.set(launcher, Date.now())
+        markLaunch(launcher.config.root).catch((error) => logger.error('Failed to mark the launch:', error))
+      })
       launcher.on('launch_close', (code) => (lastExitCode = code ?? -1))
       launcher.on('launch_crash', (crashData) => {
         const id = randomUUID()
