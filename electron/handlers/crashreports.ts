@@ -7,6 +7,7 @@ import type { Account, LauncherEvents } from 'eml-lib'
 import logger from 'electron-log/main'
 import { ADMINTOOL_URL, GAME_FOLDER } from '../const'
 import { maskTokens } from './redact'
+import { readSettings } from './settings'
 
 type CrashData = LauncherEvents['launch_crash'][0]
 type Logs = { launcherLogs: string; launchArgs: string; crashReportLog: string; latestLog: string }
@@ -122,7 +123,9 @@ export function registerCrashReportHandlers(mainWindow: BrowserWindow): CrashRep
   ipcMain.handle('crashreports:sendLogs', async (_event, payload: { account: Account; profileSlug?: string }) => {
     try {
       const sameProfile = lastLauncher && lastLauncher.config.profile.slug === payload.profileSlug
-      const launcher = sameProfile ? lastLauncher! : new Launcher({ url: ADMINTOOL_URL, root: GAME_FOLDER, profile: { slug: payload.profileSlug }, account: payload.account })
+      // Without memory, eml-lib reports its own 512-1023 MB defaults instead of the player's setting.
+      const { memory } = readSettings()
+      const launcher = sameProfile ? lastLauncher! : new Launcher({ url: ADMINTOOL_URL, root: GAME_FOLDER, profile: { slug: payload.profileSlug }, account: payload.account, memory: { min: memory.min * 1024, max: memory.max * 1024 } })
       const gameDir = launcher.config.root
       await instance.send(launcher, {
         code: sameProfile ? lastExitCode : 0,
